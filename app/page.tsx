@@ -199,8 +199,42 @@ export default function PipelinePage() {
         return
       }
 
-      setResult(data)
-      setStatus("done")
+      // The server now runs the pipeline in the background and returns a
+      // jobId; poll with short requests so no connection is held open.
+      const jobId = (data as unknown as { jobId?: string }).jobId
+      if (!jobId) {
+        setResult(data)
+        setStatus("done")
+        return
+      }
+      let failures = 0
+      for (;;) {
+        await new Promise(r => setTimeout(r, 3000))
+        let poll: (PipelineResponse & { status?: string }) | null = null
+        try {
+          const pr = await fetch(`/api/pipeline?jobId=${jobId}`, { cache: "no-store" })
+          poll = JSON.parse(await pr.text())
+          if (!pr.ok) {
+            setStatus("error")
+            setErrorMsg(poll?.error ?? `Server returned ${pr.status} ${pr.statusText}`)
+            return
+          }
+          failures = 0
+        } catch {
+          if (++failures >= 5) throw new Error("Lost connection to the server while the pipeline was running.")
+          continue
+        }
+        if (poll?.status === "error") {
+          setStatus("error")
+          setErrorMsg(poll.error ?? "Pipeline failed")
+          return
+        }
+        if (poll?.status === "done") {
+          setResult(poll)
+          setStatus("done")
+          return
+        }
+      }
     } catch (e: unknown) {
       setStatus("error")
       setErrorMsg(e instanceof Error ? e.message : String(e))

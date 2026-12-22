@@ -1,6 +1,6 @@
-import { type NextRequest, NextResponse } from "next/server"
+import { type NextRequest, NextResponse, after } from "next/server"
 import { runPipeline, rowsToXLSX, rowsToCSV, stripPIIColumns, validateEcodeIntegrity, validatePIIRedaction } from "@/lib/pipeline"
-import { cacheResult } from "@/lib/result-cache"
+import { cacheResult, createJob, finishJob, failJob, getJob } from "@/lib/result-cache"
 import crypto from "node:crypto"
 
 export const runtime = "nodejs" // Required: pipeline uses Node Buffer APIs
@@ -40,6 +40,44 @@ export async function POST(request: NextRequest) {
       pdGrade:       await toBuffer("pdGrade"),
     }
 
+    // Return immediately with a job id; the heavy work runs after the response
+    // is sent and the client polls GET /api/pipeline?jobId=…
+    const jobId = crypto.randomUUID()
+    createJob(jobId)
+    after(async () => {
+      try {
+        const payload = await executePipeline(files)
+        finishJob(jobId, payload)
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err)
+        console.error("[pipeline] Error:", message)
+        failJob(jobId, message)
+      }
+    })
+    return NextResponse.json({ success: true, jobId }, { status: 202 })
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err)
+    console.error("[pipeline] Error:", message)
+    return NextResponse.json({ error: message }, { status: 500 })
+  }
+}
+
+export async function GET(request: NextRequest) {
+  const jobId = request.nextUrl.searchParams.get("jobId") ?? ""
+  const job = getJob(jobId)
+  if (!job) {
+    return NextResponse.json(
+      { error: "Pipeline job not found (the server may have restarted). Please run again." },
+      { status: 404 }
+    )
+  }
+  if (job.status === "error") return NextResponse.json({ status: "error", error: job.error }, { status: 200 })
+  if (job.status === "done") return NextResponse.json({ status: "done", ...job.payload })
+  return NextResponse.json({ status: "running" })
+}
+
+async function executePipeline(files: Parameters<typeof runPipeline>[0]) {
+  {
     // ── Run pipeline ──────────────────────────────────────────────────────
     const result = await runPipeline(files)
 
@@ -73,17 +111,12 @@ export async function POST(request: NextRequest) {
       csvRedacted: Buffer.from(csvRedactedString),
     })
 
-    return NextResponse.json({
+    return {
       success: true,
       resultId,
       stats: result.stats,
       warnings: result.warnings,
       audit: result.audit,
-    })
-
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err)
-    console.error("[pipeline] Error:", message)
-    return NextResponse.json({ error: message }, { status: 500 })
+    } as Record<string, unknown>
   }
 }
